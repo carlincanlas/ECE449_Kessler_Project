@@ -2,12 +2,11 @@
 # Adapted from scott_dick_controller.py, Fall 2023, Dr. Scott Dick
 #
 # Three fuzzy systems, all controlling the ship every frame:
-#   1. Targeting : bullet travel time + aim error     -> turn_rate, fire
-#   2. Movement  : nearest-asteroid distance + speed  -> thrust
-#   3. Mines     : nearest-asteroid distance + speed  -> drop_mine
+#   1. Targeting : stable asteroid aim + bullet travel time -> turn_rate, fire
+#   2. Movement  : mine/threat/center target + speed + bearing -> signed thrust
+#   3. Mines     : approaching asteroid + bearing + speed + thrust -> drop_mine
 #
-# A genetic algorithm (train_ga.py) tunes the genes in GENE_SPEC. With the
-# default genes this controller behaves exactly like the original version.
+# A genetic algorithm (train_ga.py) tunes the genes in GENE_SPEC.
 
 import math
 from typing import Dict, Optional, Sequence, Tuple
@@ -21,18 +20,44 @@ from kesslergame import KesslerController
 GENE_SPEC = [
     ("bullet_s",     0.05,  0.02, 0.15),   # s: bullet travel time that counts as "short"
     ("near_hi",    200.0,  100.0, 400.0),   # px: where "Near" asteroid distance ends
-    ("thrust_scale", 1.0,   0.5,   5.0),    # multiplier on the fuzzy thrust output
+    ("thrust_scale", 6.0,   0.5,   24.0),    # multiplier: fuzzy +/-20 output can map to the game's +/-480 range, change to 6.0 default from 1.0 to increase base thrust
     ("mine_near",   80.0,   40.0, 150.0),   # px: "Near" distance for mine drops
-    ("mine_fast",    5.0,    2.0,  20.0),   # speed at which the ship counts as "fast" for mines
+    ("mine_fast",    5.0,    2.0,  20.0),   # m/s: speed transition scale for mine-drop rules
     ("mine_gap_s",   0.0,    0.0,  10.0),   # s: minimum time between mine drops
 ]
 
-# Trained genes go here (same order as GENE_SPEC). Defaults = original behaviour.
+# Trained genes go here (same order as GENE_SPEC).
 # DEFAULT_GENES = [g[1] for g in GENE_SPEC]
-DEFAULT_GENES = [0.0312, 137.7451, 2.8111, 89.7316, 5.0561, 0.0034]
+#DEFAULT_GENES = [0.0312, 137.7451, 2.8111, 89.7316, 5.0561, 0.0034]
+#Post-training genes, 12 individuals, 6 generations, 2 training cases
+#this one works for the v2 copy
+#DEFAULT_GENES = [0.0304, 164.0812, 6.7668, 89.9448, 12.7369, 0.0022]
+#after movement changes
+#DEFAULT_GENES = [0.0426, 177.7202, 3.3207, 89.4759, 4.6783, 0.0084]
+#change movement to 5.
+# DEFAULT_GENES = [0.1071, 237.0104, 5.1265, 79.2032, 4.9369, 0.2347]
+
+#DEFAULT_GENES = [0.1071, 237.0104, 6.1265, 79.2032, 4.9369, 0.2347]
+#post training
+#DEFAULT_GENES = [0.02, 194.0517, 9.8007, 95.8948, 6.2422, 0.0059]
+#Current highest performance genes
+#DEFAULT_GENES = [0.0488, 115.4308, 10.5635, 63.6482, 5.6221, 0.501]
+#current test
+#DEFAULT_GENES = [0.0348, 132.7523, 15.2734, 68.6518, 6.8115, 0.1844]
+DEFAULT_GENES = [0.0393, 110.6937, 21.4859, 50.5474, 4.4087, 0.2244]
+#DEFAULT_GENES = [0.0514, 110.6937, 24.0, 53.3388, 4.4087, 0.2244]
 
 BULLET_SPEED = 800.0
 THRUST_MAX = 480.0
+SHIP_RADIUS = 20.0
+MINE_FUSE_SECONDS = 3.0
+MINE_BLAST_RADIUS = 150.0
+CENTER_ARRIVAL_RADIUS = 50.0
+THREAT_HORIZON_SECONDS = 2.0
+THREAT_SAFETY_MARGIN = 20.0
+TARGET_LOCK_FRAMES = 8
+TARGET_SWITCH_MARGIN = 50.0
+TARGET_TRACK_TOLERANCE = 75.0
 
 
 class SnoopyFlyingAce(KesslerController):
@@ -47,9 +72,120 @@ class SnoopyFlyingAce(KesslerController):
         }
         self._frame = 0
         self._last_mine_frame = -10 ** 9
+        self._aim_target_track: Optional[Tuple[float, float, float, float, float]] = None
+        self._aim_target_frame = 0
+        self._aim_target_lock_until = 0
         self._build_targeting()
         self._build_movement()
         self._build_mines()
+
+    @staticmethod
+    def _wrapped_delta(delta: float, period: float) -> float:
+        return (delta + period / 2) % period - period / 2
+
+    def _find_approaching_threat(
+        self,
+        asteroids: Sequence[Dict],
+        ship_position: Tuple[float, float],
+        ship_velocity: Tuple[float, float],
+        map_size: Tuple[float, float],
+        ship_radius: float,
+    ) -> Optional[Tuple[Dict, float, float, float]]:
+        """Return the most urgent asteroid predicted to enter the safety radius."""
+        map_width, map_height = map_size
+        ship_x, ship_y = ship_position
+        ship_vx, ship_vy = ship_velocity
+        best_score = float('inf')
+        best_threat = None
+
+        for asteroid in asteroids:
+            dx = self._wrapped_delta(asteroid["position"][0] - ship_x, map_width)
+            dy = self._wrapped_delta(asteroid["position"][1] - ship_y, map_height)
+            rvx = asteroid["velocity"][0] - ship_vx
+            rvy = asteroid["velocity"][1] - ship_vy
+            relative_speed_squared = rvx * rvx + rvy * rvy
+            collision_radius = ship_radius + asteroid["radius"] + THREAT_SAFETY_MARGIN
+            wrap_x = math.ceil(abs(rvx) * THREAT_HORIZON_SECONDS / map_width) + 1
+            wrap_y = math.ceil(abs(rvy) * THREAT_HORIZON_SECONDS / map_height) + 1
+
+            for image_x in range(-wrap_x, wrap_x + 1):
+                for image_y in range(-wrap_y, wrap_y + 1):
+                    image_dx = dx + image_x * map_width
+                    image_dy = dy + image_y * map_height
+                    if relative_speed_squared > 1e-12:
+                        time_to_closest = max(
+                            0.0,
+                            -(image_dx * rvx + image_dy * rvy) / relative_speed_squared,
+                        )
+                    else:
+                        time_to_closest = 0.0
+                    if time_to_closest > THREAT_HORIZON_SECONDS:
+                        continue
+
+                    closest_dx = image_dx + rvx * time_to_closest
+                    closest_dy = image_dy + rvy * time_to_closest
+                    closest_distance = math.hypot(closest_dx, closest_dy)
+                    if closest_distance > collision_radius:
+                        continue
+
+                    score = (
+                        time_to_closest / THREAT_HORIZON_SECONDS
+                        + closest_distance / max(collision_radius, 1e-6)
+                    )
+                    if score < best_score:
+                        best_score = score
+                        best_threat = (asteroid, math.hypot(dx, dy), dx, dy)
+
+        return best_threat
+
+    def _select_aim_target(
+        self,
+        candidates: Sequence[Tuple[Dict, float, float, float]],
+        map_size: Tuple[float, float],
+        delta_time: float,
+    ) -> Optional[Tuple[Dict, float, float, float]]:
+        if not candidates:
+            self._aim_target_track = None
+            return None
+
+        nearest = min(candidates, key=lambda candidate: candidate[1])
+        selected = nearest
+        if self._aim_target_track is not None:
+            old_x, old_y, old_vx, old_vy, old_radius = self._aim_target_track
+            elapsed = (self._frame - self._aim_target_frame) * delta_time
+            expected_x = (old_x + old_vx * elapsed) % map_size[0]
+            expected_y = (old_y + old_vy * elapsed) % map_size[1]
+            tracked = min(
+                candidates,
+                key=lambda candidate: math.hypot(
+                    self._wrapped_delta(candidate[0]["position"][0] - expected_x, map_size[0]),
+                    self._wrapped_delta(candidate[0]["position"][1] - expected_y, map_size[1]),
+                ),
+            )
+            track_error = math.hypot(
+                self._wrapped_delta(tracked[0]["position"][0] - expected_x, map_size[0]),
+                self._wrapped_delta(tracked[0]["position"][1] - expected_y, map_size[1]),
+            )
+            track_tolerance = max(
+                TARGET_TRACK_TOLERANCE,
+                old_radius + tracked[0]["radius"] + TARGET_SWITCH_MARGIN,
+            )
+            switch_margin = (
+                2 * TARGET_SWITCH_MARGIN
+                if self._frame <= self._aim_target_lock_until
+                else TARGET_SWITCH_MARGIN
+            )
+            if track_error <= track_tolerance and tracked[1] <= nearest[1] + switch_margin:
+                selected = tracked
+
+        asteroid = selected[0]
+        x, y = asteroid["position"]
+        vx, vy = asteroid["velocity"]
+        self._aim_target_track = (x, y, vx, vy, asteroid["radius"])
+        self._aim_target_frame = self._frame
+        if selected is nearest:
+            self._aim_target_lock_until = self._frame + TARGET_LOCK_FRAMES
+        return selected
 
     def _build_targeting(self):
         s = self.g["bullet_s"]
@@ -97,7 +233,9 @@ class SnoopyFlyingAce(KesslerController):
 
         dist = ctrl.Antecedent(np.arange(0, 801, 1), 'asteroid_distance')
         speed = ctrl.Antecedent(np.arange(0, 401, 1), 'ship_speed')
-        thrust = ctrl.Consequent(np.arange(0, 20.1, 0.1), 'ship_thrust')
+        alignment = ctrl.Antecedent(np.arange(-1.0, 1.01, 0.01), 'target_alignment')
+        movement_goal = ctrl.Antecedent(np.arange(0, 1.01, 0.01), 'movement_goal')
+        thrust = ctrl.Consequent(np.arange(-20, 20.1, 0.1), 'ship_thrust')
 
         dist['Near'] = fuzz.trimf(dist.universe, [0, 0, near_hi])
         dist['Medium'] = fuzz.trimf(dist.universe, [100, 300, 500])
@@ -107,22 +245,47 @@ class SnoopyFlyingAce(KesslerController):
         speed['Medium'] = fuzz.trimf(speed.universe, [50, 150, 250])
         speed['Fast'] = fuzz.trimf(speed.universe, [200, 400, 400])
 
-        thrust['Zero'] = fuzz.trimf(thrust.universe, [0, 0, 5])
-        thrust['Low'] = fuzz.trimf(thrust.universe, [0, 5, 10])
-        thrust['Medium'] = fuzz.trimf(thrust.universe, [5, 10, 15])
-        thrust['High'] = fuzz.trimf(thrust.universe, [10, 15, 20])
+        alignment['Behind'] = fuzz.trapmf(alignment.universe, [-1, -1, -0.5, -0.2])
+        alignment['Side'] = fuzz.trimf(alignment.universe, [-0.5, 0, 0.5])
+        alignment['Ahead'] = fuzz.trapmf(alignment.universe, [0.2, 0.5, 1, 1])
 
-        rules = [
-            ctrl.Rule(dist['Near'] & speed['Slow'], thrust['Zero']),
-            ctrl.Rule(dist['Near'] & speed['Medium'], thrust['Zero']),
-            ctrl.Rule(dist['Near'] & speed['Fast'], thrust['Zero']),
-            ctrl.Rule(dist['Medium'] & speed['Slow'], thrust['Medium']),
-            ctrl.Rule(dist['Medium'] & speed['Medium'], thrust['Low']),
-            ctrl.Rule(dist['Medium'] & speed['Fast'], thrust['Zero']),
-            ctrl.Rule(dist['Far'] & speed['Slow'], thrust['High']),
-            ctrl.Rule(dist['Far'] & speed['Medium'], thrust['Medium']),
-            ctrl.Rule(dist['Far'] & speed['Fast'], thrust['Low']),
+        movement_goal['Avoid'] = fuzz.trimf(movement_goal.universe, [0, 0, 0.5])
+        movement_goal['Seek'] = fuzz.trimf(movement_goal.universe, [0.5, 1, 1])
+
+        thrust['ReverseHigh'] = fuzz.trapmf(thrust.universe, [-20, -20, -15, -8])
+        thrust['ReverseMedium'] = fuzz.trimf(thrust.universe, [-15, -8, 0])
+        thrust['ReverseLow'] = fuzz.trimf(thrust.universe, [-8, -4, 0])
+        thrust['Zero'] = fuzz.trimf(thrust.universe, [-5, 0, 5])
+        thrust['ForwardLow'] = fuzz.trimf(thrust.universe, [0, 4, 8])
+        thrust['ForwardMedium'] = fuzz.trimf(thrust.universe, [0, 8, 15])
+        thrust['ForwardHigh'] = fuzz.trapmf(thrust.universe, [8, 15, 20, 20])
+
+        magnitude_rules = [
+            ('Near', 'Slow', 'High'),
+            ('Near', 'Medium', 'Medium'),
+            ('Near', 'Fast', 'Low'),
+            ('Medium', 'Slow', 'High'),
+            ('Medium', 'Medium', 'Medium'),
+            ('Medium', 'Fast', 'Low'),
+            ('Far', 'Slow', 'High'),
+            ('Far', 'Medium', 'High'),
+            ('Far', 'Fast', 'Medium'),
         ]
+        rules = []
+        for distance, velocity, magnitude in magnitude_rules:
+            condition = dist[distance] & speed[velocity]
+            for goal, directions in (
+                ('Avoid', (('Ahead', 'Reverse'), ('Behind', 'Forward'))),
+                ('Seek', (('Ahead', 'Forward'), ('Behind', 'Reverse'))),
+            ):
+                rules.append(ctrl.Rule(
+                    condition & movement_goal[goal] & alignment['Side'],
+                    thrust[f'Forward{magnitude}']))
+                for direction, sign in directions:
+                    rules.append(ctrl.Rule(
+                        condition & movement_goal[goal] & alignment[direction],
+                        thrust[f'{sign}{magnitude}']))
+
         self.movement_control = ctrl.ControlSystem(rules)
         self.movement_sim = ctrl.ControlSystemSimulation(self.movement_control)
 
@@ -131,22 +294,63 @@ class SnoopyFlyingAce(KesslerController):
         mf = self.g["mine_fast"]
 
         mdist = ctrl.Antecedent(np.arange(0, 801, 1), 'mine_distance')
-        mspeed = ctrl.Antecedent(np.arange(0, 41, 1), 'mine_speed')
+        mspeed = ctrl.Antecedent(np.arange(0, 241, 1), 'mine_speed')
+        alignment = ctrl.Antecedent(np.arange(-1.0, 1.01, 0.01), 'asteroid_alignment')
+        incoming = ctrl.Antecedent(np.arange(0, 1.01, 0.01), 'asteroid_incoming')
+        thrust = ctrl.Antecedent(np.arange(-1.0, 1.01, 0.01), 'ship_thrust_fraction')
         mout = ctrl.Consequent(np.arange(0, 1.01, 0.01), 'mine_output')
 
         mdist['Near'] = fuzz.trimf(mdist.universe, [0, 0, mn])
         mdist['Far'] = fuzz.trimf(mdist.universe, [0.5 * mn, 800, 800])
 
-        mspeed['Slow'] = fuzz.trimf(mspeed.universe, [0, 0, 2 * mf])
-        mspeed['Fast'] = fuzz.trimf(mspeed.universe, [mf, 40, 40])
+        mspeed['Slow'] = fuzz.trapmf(mspeed.universe, [0, 0, min(2 * mf, 60), min(8 * mf, 120)])
+        mspeed['Medium'] = fuzz.trimf(mspeed.universe, [0.5 * mf, 120, 240])
+        mspeed['Fast'] = fuzz.trapmf(mspeed.universe, [100, 160, 240, 240])
+
+        alignment['Behind'] = fuzz.trapmf(alignment.universe, [-1, -1, -0.5, -0.1])
+        alignment['Side'] = fuzz.trimf(alignment.universe, [-0.3, 0, 0.3])
+        alignment['Ahead'] = fuzz.trapmf(alignment.universe, [0.1, 0.5, 1, 1])
+
+        incoming['No'] = fuzz.trimf(incoming.universe, [0, 0, 0.5])
+        incoming['Yes'] = fuzz.trimf(incoming.universe, [0.5, 1, 1])
+
+        thrust['ReverseSlight'] = fuzz.trapmf(thrust.universe, [-0.35, -0.25, -0.05, 0])
+        thrust['Coast'] = fuzz.trimf(thrust.universe, [-0.12, 0, 0.12])
+        thrust['ForwardLow'] = fuzz.trimf(thrust.universe, [0, 0.15, 0.35])
+        thrust['ForwardMedium'] = fuzz.trimf(thrust.universe, [0.2, 0.5, 0.8])
+        thrust['ForwardHigh'] = fuzz.trapmf(thrust.universe, [0.65, 0.85, 1, 1])
 
         mout['No'] = fuzz.trimf(mout.universe, [0, 0, 0.5])
         mout['Yes'] = fuzz.trimf(mout.universe, [0.5, 1, 1])
 
         rules = [
-            ctrl.Rule(mdist['Near'] & mspeed['Slow'], mout['No']),
-            ctrl.Rule(mdist['Near'] & mspeed['Fast'], mout['Yes']),
+            ctrl.Rule(incoming['No'], mout['No']),
+            ctrl.Rule(alignment['Ahead'], mout['No']),
             ctrl.Rule(mdist['Far'], mout['No']),
+            ctrl.Rule(
+                mdist['Near'] & incoming['Yes'] & alignment['Behind']
+                & mspeed['Fast'] & (thrust['ForwardLow'] | thrust['Coast']),
+                mout['Yes']),
+            ctrl.Rule(
+                mdist['Near'] & incoming['Yes'] & alignment['Behind']
+                & mspeed['Medium'] & thrust['ForwardMedium'],
+                mout['Yes']),
+            ctrl.Rule(
+                mdist['Near'] & incoming['Yes'] & alignment['Behind']
+                & mspeed['Slow'] & thrust['ForwardHigh'],
+                mout['Yes']),
+            ctrl.Rule(
+                mdist['Near'] & incoming['Yes'] & alignment['Behind']
+                & mspeed['Fast'] & thrust['ReverseSlight'],
+                mout['Yes']),
+            ctrl.Rule(
+                mdist['Near'] & incoming['Yes'] & alignment['Side']
+                & (mspeed['Medium'] | mspeed['Fast']),
+                mout['Yes']),
+            ctrl.Rule(
+                mdist['Near'] & incoming['Yes'] & alignment['Side']
+                & mspeed['Slow'] & thrust['ForwardHigh'],
+                mout['Yes']),
         ]
         self.mine_control = ctrl.ControlSystem(rules)
         self.mine_sim = ctrl.ControlSystemSimulation(self.mine_control)
@@ -165,27 +369,117 @@ class SnoopyFlyingAce(KesslerController):
     def actions(self, ship_state: Dict, game_state: Dict) -> Tuple[float, float, bool, bool]:
         self._frame += 1
         asteroids = game_state["asteroids"]
-        if not asteroids:
-            return 0.0, 0.0, False, False
-
         ship_x, ship_y = ship_state["position"][0], ship_state["position"][1]
+        map_width, map_height = game_state["map_size"]
+        try:
+            delta_time = float(game_state["delta_time"])
+        except KeyError:
+            delta_time = 1 / 30
 
         nearest = None
         nearest_d = float('inf')
+        rel_x = rel_y = 0.0
+        asteroid_candidates = []
         for a in asteroids:
-            d = math.hypot(a["position"][0] - ship_x, a["position"][1] - ship_y)
+            dx = self._wrapped_delta(a["position"][0] - ship_x, map_width)
+            dy = self._wrapped_delta(a["position"][1] - ship_y, map_height)
+            d = math.hypot(dx, dy)
+            asteroid_candidates.append((a, d, dx, dy))
             if d < nearest_d:
                 nearest, nearest_d = a, d
+                rel_x, rel_y = dx, dy
+        aim_target = self._select_aim_target(
+            asteroid_candidates,
+            (map_width, map_height),
+            delta_time,
+        )
 
-        ship_speed = math.hypot(ship_state["velocity"][0], ship_state["velocity"][1])
+        heading = math.radians(ship_state["heading"])
+        if nearest is not None:
+            ax, ay = nearest["position"][0], nearest["position"][1]
+            relative_bearing = (math.atan2(rel_y, rel_x) - heading + math.pi) % (2 * math.pi) - math.pi
+            asteroid_alignment = math.cos(relative_bearing)
+        else:
+            asteroid_alignment = 0.0
 
-        # Thrust (fuzzy) 
-        thrust = self._run(
-            self.movement_sim,
-            {'asteroid_distance': min(nearest_d, 800.0),
-             'ship_speed': min(ship_speed, 400.0)},
-            'ship_thrust', 0.0)
+        ship_vx, ship_vy = ship_state["velocity"][0], ship_state["velocity"][1]
+        ship_speed = math.hypot(ship_vx, ship_vy)
+        try:
+            ship_radius = float(ship_state["radius"])
+        except KeyError:
+            ship_radius = SHIP_RADIUS
+        try:
+            mines = game_state["mines"]
+        except KeyError:
+            mines = []
+        mine_to_escape = None
+        closest_mine_distance = float('inf')
+        escape_radius = MINE_BLAST_RADIUS + ship_radius + THREAT_SAFETY_MARGIN
+        for mine in mines:
+            if mine["remaining_time"] <= 0.0:
+                continue
+            mine_dx = self._wrapped_delta(mine["position"][0] - ship_x, map_width)
+            mine_dy = self._wrapped_delta(mine["position"][1] - ship_y, map_height)
+            mine_distance = math.hypot(mine_dx, mine_dy)
+            if mine_distance <= escape_radius and mine_distance < closest_mine_distance:
+                mine_to_escape = (mine, mine_distance, mine_dx, mine_dy)
+                closest_mine_distance = mine_distance
+
+        threat = self._find_approaching_threat(
+            asteroids,
+            (ship_x, ship_y),
+            (ship_vx, ship_vy),
+            (map_width, map_height),
+            ship_radius,
+        )
+
+        if mine_to_escape is not None:
+            _mine, movement_distance, movement_dx, movement_dy = mine_to_escape
+            movement_bearing = (
+                math.atan2(movement_dy, movement_dx) - heading + math.pi
+            ) % (2 * math.pi) - math.pi
+            target_alignment = math.cos(movement_bearing)
+            movement_goal = 0.0
+            center_target = False
+        elif threat is not None:
+            _threat_asteroid, movement_distance, movement_dx, movement_dy = threat
+            movement_bearing = (
+                math.atan2(movement_dy, movement_dx) - heading + math.pi
+            ) % (2 * math.pi) - math.pi
+            target_alignment = math.cos(movement_bearing)
+            movement_goal = 0.0
+            center_target = False
+        elif nearest is not None and nearest_d <= self.g["near_hi"]:
+            movement_distance = nearest_d
+            target_alignment = asteroid_alignment
+            movement_goal = 0.0
+            center_target = False
+        else:
+            target_dx = self._wrapped_delta(map_width / 2 - ship_x, map_width)
+            target_dy = self._wrapped_delta(map_height / 2 - ship_y, map_height)
+            movement_distance = math.hypot(target_dx, target_dy)
+            target_bearing = (math.atan2(target_dy, target_dx) - heading + math.pi) % (2 * math.pi) - math.pi
+            target_alignment = math.cos(target_bearing)
+            movement_goal = 1.0
+            center_target = True
+
+        if center_target and movement_distance <= CENTER_ARRIVAL_RADIUS:
+            thrust = 0.0
+        else:
+            thrust = self._run(
+                self.movement_sim,
+                {'asteroid_distance': min(movement_distance, 800.0),
+                 'ship_speed': min(ship_speed, 400.0),
+                 'target_alignment': target_alignment,
+                 'movement_goal': movement_goal},
+                'ship_thrust', 0.0)
         thrust = max(-THRUST_MAX, min(THRUST_MAX, thrust * self.g["thrust_scale"]))
+
+        if nearest is None:
+            return float(thrust), 0.0, False, False
+
+        if aim_target is None:
+            raise RuntimeError("an asteroid exists but no aiming target was selected")
 
         # Mines (fuzzy) 
         drop_mine = False
@@ -195,24 +489,51 @@ class SnoopyFlyingAce(KesslerController):
             mines_left = 0
         gap_frames = int(self.g["mine_gap_s"] * 30)
         if mines_left > 0 and self._frame - self._last_mine_frame >= gap_frames:
+            asteroid_vx, asteroid_vy = nearest["velocity"][0], nearest["velocity"][1]
+            delta_time = float(game_state["delta_time"])
+            mine_x = (ship_x + ship_vx * delta_time) % map_width
+            mine_y = (ship_y + ship_vy * delta_time) % map_height
+            fuse_end = MINE_FUSE_SECONDS + delta_time
+            future_x = (ax + asteroid_vx * fuse_end) % map_width
+            future_y = (ay + asteroid_vy * fuse_end) % map_height
+            future_dx = self._wrapped_delta(future_x - mine_x, map_width)
+            future_dy = self._wrapped_delta(future_y - mine_y, map_height)
+            future_distance = math.hypot(future_dx, future_dy)
+            asteroid_heading_toward_ship = rel_x * asteroid_vx + rel_y * asteroid_vy < 0
+            asteroid_incoming = (
+                asteroid_heading_toward_ship
+                and future_distance <= MINE_BLAST_RADIUS + nearest["radius"]
+            )
+
             m = self._run(
                 self.mine_sim,
                 {'mine_distance': min(nearest_d, 800.0),
-                 'mine_speed': min(ship_speed, 40.0)},
+                 'mine_speed': min(ship_speed, 240.0),
+                 'asteroid_alignment': asteroid_alignment,
+                 'asteroid_incoming': float(asteroid_incoming),
+                 'ship_thrust_fraction': thrust / THRUST_MAX},
                 'mine_output', 0.0)
             if m >= 0.5:
                 drop_mine = True
                 self._last_mine_frame = self._frame
 
         # Targeting (intercept time from relative motion)
-        ax, ay = nearest["position"][0], nearest["position"][1]
-        avx, avy = nearest["velocity"][0], nearest["velocity"][1]
-        rel_x, rel_y = ax - ship_x, ay - ship_y
+        aim_asteroid, _aim_distance, aim_rel_x, aim_rel_y = aim_target
+        avx, avy = aim_asteroid["velocity"][0], aim_asteroid["velocity"][1]
 
         a = avx ** 2 + avy ** 2 - BULLET_SPEED ** 2
-        b = 2 * (rel_x * avx + rel_y * avy)
-        c = rel_x ** 2 + rel_y ** 2
+        b = 2 * (aim_rel_x * avx + aim_rel_y * avy)
+        c = aim_rel_x ** 2 + aim_rel_y ** 2
         bullet_t = 0.0
+
+        #Relative velocity of asteroid to ship instead of absolute velocity, to avoid overshooting the target
+        #rvx = avx - ship_vx
+        #rvy = avy - ship_vy
+
+        #a = rvx ** 2 + rvy ** 2 - BULLET_SPEED ** 2
+        #b = 2 * (rel_x * rvx + rel_y * rvy)
+        #c = rel_x ** 2 + rel_y ** 2
+
 
         if abs(a) > 1e-9:
             disc = b ** 2 - 4 * a * c
@@ -227,7 +548,9 @@ class SnoopyFlyingAce(KesslerController):
                 bullet_t = t
 
         t_hit = bullet_t + 1 / 30
-        target_angle = math.atan2(ay + avy * t_hit - ship_y, ax + avx * t_hit - ship_x)
+        future_rel_x = self._wrapped_delta(aim_rel_x + avx * t_hit, map_width)
+        future_rel_y = self._wrapped_delta(aim_rel_y + avy * t_hit, map_height)
+        target_angle = math.atan2(future_rel_y, future_rel_x)
         theta = target_angle - math.radians(ship_state["heading"])
         theta = (theta + math.pi) % (2 * math.pi) - math.pi
 
@@ -244,6 +567,11 @@ class SnoopyFlyingAce(KesslerController):
         except Exception:
             turn_rate = math.copysign(180.0, theta)
             fire = False
+        hit_tolerance = math.atan2(
+            aim_asteroid["radius"],
+            max(math.hypot(future_rel_x, future_rel_y), 1e-6),
+        )
+        fire = fire or abs(theta) <= hit_tolerance
 
         return float(thrust), float(turn_rate), bool(fire), bool(drop_mine)
 
