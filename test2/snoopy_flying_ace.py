@@ -1,6 +1,9 @@
 # SnoopyFlyingAce - genetic fuzzy tree controller for the Kessler Game (Asteroids)
-# Adapted from scott_dick_controller.py, Fall 2023, Dr. Scott Dick
-#
+# Group #13
+# Hang, Damien Minh-Lee
+# Nguyen, Ricky
+# Canlas, Carlin 
+
 # Three fuzzy systems, all controlling the ship every frame:
 #   1. Targeting : stable asteroid aim + bullet travel time -> turn_rate, fire
 #   2. Movement  : mine/threat/center target + speed + bearing -> signed thrust
@@ -8,13 +11,23 @@
 #
 # A genetic algorithm (train_ga.py) tunes the genes in GENE_SPEC.
 
+import json
 import math
+import os
+import random
+import sys
+import time
+from multiprocessing import Pool
 from typing import Dict, Optional, Sequence, Tuple
 
 import numpy as np
 import skfuzzy as fuzz
 from skfuzzy import control as ctrl
-from kesslergame import KesslerController
+from kesslergame import KesslerController, Scenario, KesslerGame, GraphicsType
+try:
+    from kesslergame import TrainerEnvironment      # fast, no graphics
+except ImportError:
+    TrainerEnvironment = None
 
 # (name, default, low, high) -- the GA searches between low and high.
 GENE_SPEC = [
@@ -26,8 +39,10 @@ GENE_SPEC = [
     ("mine_gap_s",   0.0,    0.0,  10.0),   # s: minimum time between mine drops
 ]
 
-# Trained genes go here (same order as GENE_SPEC).
+# Trained genes go here (same order as GENE_SPEC)
+
 # DEFAULT_GENES = [g[1] for g in GENE_SPEC]
+
 #DEFAULT_GENES = [0.0312, 137.7451, 2.8111, 89.7316, 5.0561, 0.0034]
 #Post-training genes, 12 individuals, 6 generations, 2 training cases
 #this one works for the v2 copy
@@ -35,7 +50,7 @@ GENE_SPEC = [
 #after movement changes
 #DEFAULT_GENES = [0.0426, 177.7202, 3.3207, 89.4759, 4.6783, 0.0084]
 #change movement to 5.
-# DEFAULT_GENES = [0.1071, 237.0104, 5.1265, 79.2032, 4.9369, 0.2347]
+#DEFAULT_GENES = [0.1071, 237.0104, 5.1265, 79.2032, 4.9369, 0.2347]
 
 #DEFAULT_GENES = [0.1071, 237.0104, 6.1265, 79.2032, 4.9369, 0.2347]
 #post training
@@ -44,8 +59,14 @@ GENE_SPEC = [
 #DEFAULT_GENES = [0.0488, 115.4308, 10.5635, 63.6482, 5.6221, 0.501]
 #current test
 #DEFAULT_GENES = [0.0348, 132.7523, 15.2734, 68.6518, 6.8115, 0.1844]
-DEFAULT_GENES = [0.0393, 110.6937, 21.4859, 50.5474, 4.4087, 0.2244]
+
+# Best genes found by the genetic algorithm at the bottom of this file
+# (population 12, 6 generations, 2 training scenarios).
+# To retrain: python snoopy_flying_ace.py 12 6
+# Order matches GENE_SPEC above.
+#DEFAULT_GENES = [0.0393, 110.6937, 21.4859, 50.5474, 4.4087, 0.2244]
 #DEFAULT_GENES = [0.0514, 110.6937, 24.0, 53.3388, 4.4087, 0.2244]
+DEFAULT_GENES = [0.0393, 100.0, 22.2373, 50.5474, 3.8093, 0.4191]
 
 BULLET_SPEED = 800.0
 THRUST_MAX = 480.0
@@ -571,10 +592,127 @@ class SnoopyFlyingAce(KesslerController):
             aim_asteroid["radius"],
             max(math.hypot(future_rel_x, future_rel_y), 1e-6),
         )
-        fire = fire or abs(theta) <= hit_tolerance
 
         return float(thrust), float(turn_rate), bool(fire), bool(drop_mine)
 
     @property
     def name(self) -> str:
         return "SnoopyFlyingAce"
+
+
+# (number of asteroids, random seed). Same cases for every individual so the
+# comparison between individuals is fair.
+TRAIN_CASES = [(8, 1), (12, 2)]
+TRAIN_TIME_LIMIT = 60          # simulated seconds per game; matches the real tests, so deaths show up
+
+def make_game():
+    settings = {'perf_tracker': False,
+                'graphics_type': GraphicsType.NoGraphics,
+                'realtime_multiplier': 0,
+                'graphics_obj': None,
+                'frequency': 30}
+    if TrainerEnvironment is not None:
+        return TrainerEnvironment(settings=settings)
+    return KesslerGame(settings=settings)
+
+def make_scenario(num_asteroids, time_limit):
+    return Scenario(name=f'train_{num_asteroids}',
+                    num_asteroids=num_asteroids,
+                    ship_states=[
+                        {'position': (400, 400), 'angle': 90, 'lives': 3, 'team': 1, 'mines_remaining': 3},
+                    ],
+                    map_size=(1000, 800),
+                    time_limit=time_limit,
+                    ammo_limit_multiplier=0,      # unlimited bullets
+                    stop_if_no_ammo=False)
+
+def evaluate(genes):
+    """Average fitness of one gene list over the training cases."""
+    total = 0.0
+    try:
+        for num_asteroids, seed in TRAIN_CASES:
+            random.seed(seed)
+            np.random.seed(seed)
+            game = make_game()
+            score, _ = game.run(scenario=make_scenario(num_asteroids, TRAIN_TIME_LIMIT),
+                                controllers=[SnoopyFlyingAce(genes)])
+            team = score.teams[0]
+            # Reward kills and accuracy, punish deaths.
+            total += team.asteroids_hit + 20.0 * team.accuracy - 15.0 * team.deaths
+        return total / len(TRAIN_CASES)
+    except Exception as exc:
+        print('evaluation failed:', repr(exc))
+        return -1000.0
+
+
+# ---------------------------------------------------------------- GA ops
+def clip_genes(genes):
+    return [min(max(v, lo), hi) for v, (_n, _d, lo, hi) in zip(genes, GENE_SPEC)]
+
+
+def random_near_default(sigma=0.15):
+    return clip_genes([d + random.gauss(0, sigma * (hi - lo)) for (_n, d, lo, hi) in GENE_SPEC])
+
+def crossover(a, b, alpha=0.25):
+    child = []
+    for x, y in zip(a, b):
+        lo, hi = min(x, y), max(x, y)
+        span = hi - lo
+        child.append(random.uniform(lo - alpha * span, hi + alpha * span))
+    return clip_genes(child)
+
+
+def mutate(genes, rate=0.25, sigma=0.12):
+    out = list(genes)
+    for i, (_n, _d, lo, hi) in enumerate(GENE_SPEC):
+        if random.random() < rate:
+            out[i] += random.gauss(0, sigma * (hi - lo))
+    return clip_genes(out)
+
+def tournament(pop, fit, k=3):
+    best = max(random.sample(range(len(pop)), k), key=lambda i: fit[i])
+    return pop[best]
+
+def save(best, fitness, generation):
+    with open('best_genes.json', 'w') as f:
+        json.dump({'generation': generation, 'fitness': fitness,
+                   'names': [g[0] for g in GENE_SPEC], 'genes': best}, f, indent=2)
+
+
+def main():
+    pop_size = int(sys.argv[1]) if len(sys.argv) > 1 else 12
+    generations = int(sys.argv[2]) if len(sys.argv) > 2 else 6
+    elite = 2
+    random.seed(0)
+
+    # Start from the current best genes AND the GENE_SPEC defaults.
+    spec_defaults = [g[1] for g in GENE_SPEC]
+    pop = [list(DEFAULT_GENES), spec_defaults] + [random_near_default() for _ in range(pop_size - 2)]
+    workers = max(1, (os.cpu_count() or 2) - 1)
+    best, best_fit = None, -1e18
+
+    try:
+        with Pool(workers) as pool:
+            for gen in range(generations):
+                t0 = time.time()
+                fit = pool.map(evaluate, pop)
+                order = sorted(range(len(pop)), key=lambda i: fit[i], reverse=True)
+                if fit[order[0]] > best_fit:
+                    best, best_fit = list(pop[order[0]]), fit[order[0]]
+                save(best, best_fit, gen)
+                print(f'gen {gen + 1}/{generations}  best={best_fit:.2f}  '
+                      f'mean={sum(fit) / len(fit):.2f}  ({time.time() - t0:.0f}s)', flush=True)
+
+                nxt = [list(pop[i]) for i in order[:elite]]
+                while len(nxt) < pop_size:
+                    nxt.append(mutate(crossover(tournament(pop, fit), tournament(pop, fit))))
+                pop = nxt
+    except KeyboardInterrupt:
+        print('\nstopped early, using best so far')
+
+    if best is not None:
+        print('\nPaste this into snoopy_flying_ace.py (replace the DEFAULT_GENES line):')
+        print('DEFAULT_GENES = ' + repr([round(v, 4) for v in best]))
+
+if __name__ == '__main__':
+    main()

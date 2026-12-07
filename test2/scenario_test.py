@@ -35,7 +35,7 @@ game = KesslerGame(settings=game_settings)  # Use this to visualize the game sce
 pre = time.perf_counter()
 score, perf_data = game.run(
     scenario=my_test_scenario, 
-    controllers=[SnoopyFlyingAce()]
+    controllers=[SnoopyFlyingAce(), TestController()]
 )
 
 # Print out some general info about the result
