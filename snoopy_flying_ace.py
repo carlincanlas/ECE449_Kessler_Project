@@ -641,7 +641,7 @@ def evaluate(genes):
                                 controllers=[SnoopyFlyingAce(genes)])
             team = score.teams[0]
             # Reward kills and accuracy, punish deaths.
-            total += team.asteroids_hit + 5.0 * team.accuracy - 15.0 * team.deaths
+            total += team.asteroids_hit + 20.0 * team.accuracy - 15.0 * team.deaths
         return total / len(TRAIN_CASES)
     except Exception as exc:
         print('evaluation failed:', repr(exc))
