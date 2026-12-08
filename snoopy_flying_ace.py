@@ -3,13 +3,16 @@
 # Hang, Damien Minh-Lee
 # Nguyen, Ricky
 # Canlas, Carlin 
+#
+# A weakness we still notice in our controller is that it struggles when starting with many
+# asteroids at spawn, and mine use is not as effective as it could be due to our time constraints. 
 
 # Three fuzzy systems, all controlling the ship every frame:
 #   1. Targeting : stable asteroid aim + bullet travel time -> turn_rate, fire
 #   2. Movement  : mine/threat/center target + speed + bearing -> signed thrust
 #   3. Mines     : approaching asteroid + bearing + speed + thrust -> drop_mine
 #
-# A genetic algorithm (train_ga.py) tunes the genes in GENE_SPEC.
+# A genetic algorithm (at the bottom of this file) tunes the genes in GENE_SPEC.
 
 import json
 import math
@@ -638,7 +641,7 @@ def evaluate(genes):
                                 controllers=[SnoopyFlyingAce(genes)])
             team = score.teams[0]
             # Reward kills and accuracy, punish deaths.
-            total += team.asteroids_hit + 20.0 * team.accuracy - 15.0 * team.deaths
+            total += team.asteroids_hit + 5.0 * team.accuracy - 15.0 * team.deaths
         return total / len(TRAIN_CASES)
     except Exception as exc:
         print('evaluation failed:', repr(exc))
